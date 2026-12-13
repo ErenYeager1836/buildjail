@@ -57,7 +57,9 @@ jobs:
       - name: Escape tests as root
         # CI containers often build as root; root's capabilities must not help.
         run: |
-          bin=$(find target/debug/deps -maxdepth 1 -type f -executable -name 'escape-*' | head -1)
+          bin=$(cargo test --features probe --test escape --no-run --message-format=json \
+            | jq -r 'select(.profile.test == true and .target.name == "escape") | .executable')
+          test -x "$bin"
           sudo -E "$bin"
 
   bench:

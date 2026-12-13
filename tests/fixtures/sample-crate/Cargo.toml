@@ -1,0 +1,11 @@
+[package]
+name = "sample-crate"
+version = "0.1.0"
+edition = "2021"
+publish = false
+build = "build.rs"
+
+[dependencies]
+sample-macros = { path = "macros" }
+
+[workspace]

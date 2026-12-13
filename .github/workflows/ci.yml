@@ -56,6 +56,10 @@ jobs:
         run: cargo test --features probe
       - name: Escape tests as root
         # CI containers often build as root; root's capabilities must not help.
+        # Root keeps no capabilities in the jail, so it cannot traverse the
+        # runner's 0750 home directory; build where every user can reach.
+        env:
+          CARGO_TARGET_DIR: /tmp/buildjail-target
         run: |
           bin=$(cargo test --features probe --test escape --no-run --message-format=json \
             | jq -r 'select(.profile.test == true and .target.name == "escape") | .executable')

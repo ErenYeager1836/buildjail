@@ -291,7 +291,10 @@ must be checked.
    `/proc/<buildjail>/environ`, and with it every secret buildjail had just
    scrubbed. The cause is `CAP_SYS_PTRACE`. The fix is to drop all capabilities
    (section 4.1, item 8). It is covered by `t04_read_parent_environ_landlock_alone`
-   and `t15_capabilities_are_dropped`.
+   and `t15_capabilities_are_dropped`. A side effect: root inside the jail has
+   no `CAP_DAC_OVERRIDE`, so it can only open what uid 0 owns or what is
+   world-accessible. CI found this when root could not reach a toolchain under
+   another user's `0750` home directory.
 2. **rustc needs exactly what its flags name.** Proc macros are loaded from
    `--extern` paths and `-L dependency=` dirs. Granting the paths those flags name,
    rather than guessing from `--out-dir`, made ripgrep build under the wrapper.

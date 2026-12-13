@@ -61,6 +61,10 @@ Debian 12+, Fedora 35+, Arch) and seccomp. Newer kernels add layers: TCP rules f
 If Landlock or seccomp is missing, buildjail refuses to run unless you pass
 `--allow-weaker`.
 
+Running as root works, but the jailed step keeps no capabilities. It can open only
+files that uid 0 owns or that are world-accessible, so keep toolchains and sources
+out of other users' private home directories.
+
 ## Use it
 
 Dependencies are always downloaded first, outside the jail. The jailed phase is offline.

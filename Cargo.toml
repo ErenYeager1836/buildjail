@@ -1,0 +1,45 @@
+[package]
+name = "buildjail"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Run package build scripts (build.rs, proc macros, setup.py, PEP 517) with no network and no access to your secrets"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/ErenYeager1836/buildjail"
+readme = "README.md"
+keywords = ["sandbox", "landlock", "seccomp", "supply-chain", "build"]
+categories = ["command-line-utilities", "development-tools::build-utils", "os::linux-apis"]
+exclude = ["tests/fixtures/**/target", ".github"]
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+[dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+landlock = "0.4.8"
+libc = "0.2.191"
+rustix = { version = "1.1.6", features = ["process", "fs", "thread", "mount", "system"] }
+seccompiler = "0.5.0"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+toml = "1.2.3"
+
+[features]
+# Builds the escape-test helper binary. Not for production installs.
+probe = []
+
+[[bin]]
+name = "buildjail"
+path = "src/main.rs"
+
+[[bin]]
+name = "buildjail-probe"
+path = "src/bin/buildjail-probe.rs"
+required-features = ["probe"]
+test = false
+
+[[bench]]
+name = "overhead"
+harness = false

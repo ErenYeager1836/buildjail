@@ -132,6 +132,11 @@ enum Pep517Cmd {
         /// requirements installed (see `buildjail pep517 requires`).
         #[arg(long, default_value = "python3")]
         python: PathBuf,
+        /// For Rust-backed packages (maturin, setuptools-rust): run
+        /// `cargo fetch` for the source's Cargo manifests outside the jail
+        /// first, then build offline with a credential-free CARGO_HOME.
+        #[arg(long)]
+        cargo_fetch: bool,
         /// The sdist (.tar.gz or .zip) or source directory.
         source: PathBuf,
     },
@@ -223,9 +228,25 @@ fn real_main() -> Result<i32> {
             common,
             out,
             python,
+            cargo_fetch,
             source,
         }) => {
-            let policy = modes::pep517_policy(&source, &out, &python, &common.grants(), &tc)?;
+            let mut policy = modes::pep517_policy(&source, &out, &python, &common.grants(), &tc)?;
+            let mut shadow = None;
+            if cargo_fetch {
+                modes::cargo_fetch_source(&source)?;
+                let dir = std::env::temp_dir()
+                    .join(format!("buildjail-cargo-home-{}", std::process::id()));
+                let _ = std::fs::remove_dir_all(&dir);
+                modes::make_shadow_cargo_home(&tc, &dir)?;
+                modes::grant_offline_cargo(&mut policy, &tc, &dir)?;
+                // SAFETY: single-threaded at this point.
+                unsafe {
+                    std::env::set_var("CARGO_HOME", &dir);
+                    std::env::set_var("CARGO_NET_OFFLINE", "true");
+                }
+                shadow = Some(dir);
+            }
             let src = std::fs::canonicalize(&source)?;
             let out = std::fs::canonicalize(&out)?;
             let argv: Vec<OsString> = vec![
@@ -236,7 +257,11 @@ fn real_main() -> Result<i32> {
                 src.into_os_string(),
                 out.into_os_string(),
             ];
-            execute(&argv, policy, &common)
+            let r = execute(&argv, policy, &common);
+            if let Some(dir) = shadow {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+            r
         }
         Cmd::Doctor { json } => {
             doctor(json);

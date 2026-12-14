@@ -36,6 +36,35 @@ UA = "buildjail-scan (https://github.com/ErenYeager1836/buildjail)"
 TOP_URL = "https://raw.githubusercontent.com/hugovk/top-pypi-packages/main/top-pypi-packages.min.json"
 DEFAULT_REQUIRES = ["setuptools>=40.8.0", "wheel"]
 
+# Unpack an sdist and ask its backend for get_requires_for_build_wheel().
+DYNAMIC_REQUIRES = r"""
+import importlib, json, os, sys, sysconfig, tarfile, tomllib, zipfile
+src = sys.argv[1]
+work = os.path.join(os.environ["TMPDIR"], "src")
+if src.endswith(".zip"):
+    zipfile.ZipFile(src).extractall(work)
+else:
+    with tarfile.open(src) as t:
+        t.extractall(work, filter="data")
+entries = os.listdir(work)
+if len(entries) == 1:
+    work = os.path.join(work, entries[0])
+os.chdir(work)
+os.environ["PATH"] = sysconfig.get_path("scripts") + os.pathsep + os.environ.get("PATH", "")
+cfg = {}
+if os.path.exists("pyproject.toml"):
+    with open("pyproject.toml", "rb") as f:
+        cfg = tomllib.load(f).get("build-system", {})
+for p in reversed(cfg.get("backend-path", [])):
+    sys.path.insert(0, os.path.abspath(p))
+mod, _, attr = cfg.get("build-backend", "setuptools.build_meta:__legacy__").partition(":")
+obj = importlib.import_module(mod)
+for part in filter(None, attr.split(".")):
+    obj = getattr(obj, part)
+hook = getattr(obj, "get_requires_for_build_wheel", None)
+print(json.dumps(list(hook()) if hook else []))
+"""
+
 
 def get_json(url: str):
     req = urllib.request.Request(url, headers={"User-Agent": UA})
@@ -70,6 +99,15 @@ def build_system(sdist: Path) -> dict:
         return tomllib.loads(data.decode()).get("build-system", {})
     except (tomllib.TOMLDecodeError, UnicodeDecodeError):
         return {}
+
+
+def has_cargo_lock(sdist: Path) -> bool:
+    """Rust-backed (maturin, setuptools-rust): needs `--cargo-fetch`."""
+    if sdist.suffix == ".zip":
+        with zipfile.ZipFile(sdist) as z:
+            return any(n.endswith("/Cargo.lock") for n in z.namelist())
+    with tarfile.open(sdist) as t:
+        return any(n.endswith("/Cargo.lock") for n in t.getnames())
 
 
 def run(cmd, cwd=None, env=None, timeout=600):
@@ -119,10 +157,26 @@ def scan_one(pkg: dict, work: Path, jail: str, python: str, frontend: str, timeo
             ["uv", "pip", "install", "--quiet", "--python", str(venv / "bin/python"), *requires, "wheel"],
             timeout=timeout,
         )
+    py = str(venv / "bin/python")
+    if st == "ok":
+        # Dynamic requirements (get_requires_for_build_wheel), asked of the
+        # backend outside the jail, as pip and build do before building.
+        with tempfile.TemporaryDirectory(dir=d) as tmp:
+            env = dict(os.environ, TMPDIR=tmp)
+            q = run([py, "-I", "-c", DYNAMIC_REQUIRES, str(sdist)], env=env, timeout=timeout)
+        extra = []
+        if q[0] == "ok":
+            try:
+                extra = json.loads(q[2].strip().splitlines()[-1])
+            except (ValueError, IndexError):
+                extra = []
+        res["dynamic_requires"] = extra
+        if extra:
+            st, _, _, err = run(["uv", "pip", "install", "--quiet", "--python", py, *extra],
+                                timeout=timeout)
     if st != "ok":
         res.update(result="build-deps-failed", detail=err[-1500:])
         return res
-    py = str(venv / "bin/python")
 
     with tempfile.TemporaryDirectory(dir=d) as tmp:
         out = d / "out-baseline"
@@ -136,8 +190,11 @@ def scan_one(pkg: dict, work: Path, jail: str, python: str, frontend: str, timeo
         return res
 
     audit = d / "audit.json"
+    rust = has_cargo_lock(sdist)
+    res["rust"] = rust
     j = run([jail, "pep517", "wheel", "--python", py, "--out", str(d / "out-jail"),
-             "--audit", str(audit), str(sdist)], timeout=timeout)
+             "--audit", str(audit), *(["--cargo-fetch"] if rust else []), str(sdist)],
+            timeout=timeout)
     res["jailed"] = {"status": j[0], "seconds": round(j[1], 1)}
     try:
         log = json.loads(audit.read_text())

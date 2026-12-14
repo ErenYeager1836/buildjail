@@ -908,33 +908,55 @@ fn is_fd_link(p: &Path) -> bool {
 /// With `follow == false` the last component is not resolved.
 fn canonicalize_lenient(p: &Path, follow: bool) -> PathBuf {
     let normalized = normalize(p);
-    let (head, last) = match (follow, normalized.file_name()) {
-        (false, Some(name)) => (
-            normalized.parent().unwrap_or(Path::new("/")).to_path_buf(),
-            Some(name.to_os_string()),
-        ),
-        _ => (normalized.clone(), None),
+    let (Some(parent), Some(name)) = (normalized.parent(), normalized.file_name()) else {
+        return normalized; // "/"
     };
+    let joined = canonical_dir(parent).join(name);
+    // A final symlink is followed unless O_NOFOLLOW (or the call never follows).
+    if follow && std::fs::symlink_metadata(&joined).is_ok_and(|m| m.file_type().is_symlink()) {
+        return std::fs::canonicalize(&joined).unwrap_or(joined);
+    }
+    joined
+}
+
+/// Canonical form of a directory, cached: builds open many files in few
+/// directories, and resolving each path from scratch dominated audit cost.
+fn canonical_dir(dir: &Path) -> PathBuf {
+    use std::cell::RefCell;
+    thread_local! {
+        static CACHE: RefCell<HashMap<PathBuf, PathBuf>> = RefCell::new(HashMap::new());
+    }
+    if let Some(hit) = CACHE.with(|c| c.borrow().get(dir).cloned()) {
+        return hit;
+    }
     let mut rest: Vec<std::ffi::OsString> = Vec::new();
-    let mut cur = head.as_path();
+    let mut cur = dir;
     let base = loop {
         if let Ok(c) = std::fs::canonicalize(cur) {
-            break c;
+            break Some(c);
         }
         match (cur.file_name(), cur.parent()) {
             (Some(n), Some(parent)) => {
                 rest.push(n.to_os_string());
                 cur = parent;
             }
-            _ => break PathBuf::from("/"),
+            _ => break None,
         }
     };
-    let mut out = base;
+    let complete = rest.is_empty() && base.is_some();
+    let mut out = base.unwrap_or_else(|| PathBuf::from("/"));
     for n in rest.into_iter().rev() {
         out.push(n);
     }
-    if let Some(l) = last {
-        out.push(l);
+    // Cache only directories that exist; a missing one may be created later.
+    if complete {
+        CACHE.with(|c| {
+            let mut c = c.borrow_mut();
+            if c.len() > 100_000 {
+                c.clear();
+            }
+            c.insert(dir.to_path_buf(), out.clone());
+        });
     }
     out
 }

@@ -10,6 +10,10 @@
 - A GitHub Action (`action.yml`) that runs a build in the jail, writes the
   refusals and a suggested policy to the job summary, and fails on any attempt
   to read a credential location.
+- `pep517 wheel --cargo-fetch` for Rust-backed packages (maturin,
+  setuptools-rust): fetch crates outside the jail, build offline inside.
+- `pep517 wheel` puts the build environment's scripts on `PATH` and lets the
+  build run the Rust toolchain, so maturin, meson-python and Cython builds work.
 - `scan/`: scripts that build the most-downloaded crates and PyPI sdists with
   and without the jail, and the results (see SCAN.md).
 

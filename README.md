@@ -114,7 +114,18 @@ $ buildjail pep517 wheel --python .build-venv/bin/python --out dist sdists/somep
 ```
 
 buildjail acts as the PEP 517 frontend: it unpacks the sdist in a private temp dir,
-imports the backend and calls `build_wheel`. The source tree stays read-only.
+imports the backend and calls `build_wheel`. The source tree stays read-only, and
+the build environment's scripts (`maturin`, `meson`, `cython`) are on `PATH`.
+
+Rust-backed packages (maturin, setuptools-rust) also need their crates. Add
+`--cargo-fetch`: buildjail runs `cargo fetch --locked` for the sdist's Cargo
+manifests outside the jail (from `/`, so no config shipped in the sdist applies,
+and no build script runs), then builds offline with a `CARGO_HOME` that has no
+credentials:
+
+```console
+$ buildjail pep517 wheel --cargo-fetch --python .build-venv/bin/python --out dist sdists/rpds_py-0.30.0.tar.gz
+```
 
 ### Anything else
 

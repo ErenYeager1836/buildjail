@@ -69,6 +69,90 @@ pub fn cargo_run_policy(g: &Grants, tc: &Toolchain, shadow: &Path) -> Result<Pol
     Ok(p)
 }
 
+/// Let an offline Cargo run inside a PEP 517 build: the shadow `CARGO_HOME`
+/// and the registry it links to (Cargo extracts `.crate` files there).
+pub fn grant_offline_cargo(p: &mut Policy, tc: &Toolchain, shadow: &Path) -> Result<()> {
+    p.write.push(tc.cargo_home.join("registry"));
+    p.write.push(tc.cargo_home.join("git"));
+    p.read.push(tc.cargo_home.join("config.toml"));
+    p.read.push(tc.cargo_home.join("config"));
+    p.write.push(shadow.to_path_buf());
+    p.check_sensitive(tc)
+}
+
+/// Fetch the crates a Python source's Cargo manifests need, outside the jail,
+/// so the jailed build can run offline. Cargo runs from `/` with
+/// `--manifest-path`, so no `.cargo/config.toml` shipped in the source applies,
+/// and `cargo fetch` runs no build scripts.
+pub fn cargo_fetch_source(src: &Path) -> Result<()> {
+    let tmp = std::env::temp_dir().join(format!("buildjail-fetch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let root = if src.is_file() {
+        std::fs::create_dir_all(&tmp)?;
+        let name = src.to_string_lossy();
+        let status = if name.ends_with(".zip") {
+            std::process::Command::new("unzip")
+                .args(["-q", "-d"])
+                .arg(&tmp)
+                .arg(src)
+                .status()
+        } else {
+            std::process::Command::new("tar")
+                .arg("-xf")
+                .arg(src)
+                .arg("-C")
+                .arg(&tmp)
+                .status()
+        }
+        .context("unpacking the sdist")?;
+        if !status.success() {
+            bail!("could not unpack {}", src.display());
+        }
+        tmp.clone()
+    } else {
+        src.to_path_buf()
+    };
+    let mut manifests = Vec::new();
+    find_files(&root, "Cargo.lock", 4, &mut manifests);
+    let mut fetched = 0;
+    for lock in manifests {
+        let manifest = lock.with_file_name("Cargo.toml");
+        if !manifest.exists() {
+            continue;
+        }
+        let status = std::process::Command::new("cargo")
+            .current_dir("/")
+            .args(["fetch", "--locked", "--manifest-path"])
+            .arg(&manifest)
+            .status()
+            .context("running cargo fetch")?;
+        if !status.success() {
+            bail!("cargo fetch failed for {}", manifest.display());
+        }
+        fetched += 1;
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
+    if fetched == 0 {
+        bail!("--cargo-fetch: no Cargo.lock with a Cargo.toml found in the source");
+    }
+    Ok(())
+}
+
+fn find_files(dir: &Path, name: &str, depth: u32, out: &mut Vec<PathBuf>) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in rd.flatten() {
+        let p = e.path();
+        let Ok(ft) = e.file_type() else { continue };
+        if ft.is_dir() && depth > 0 {
+            find_files(&p, name, depth - 1, out);
+        } else if ft.is_file() && e.file_name() == name {
+            out.push(p);
+        }
+    }
+}
+
 /// Build the shadow `CARGO_HOME` described in [`cargo_run_policy`].
 pub fn make_shadow_cargo_home(tc: &Toolchain, shadow: &Path) -> Result<()> {
     std::fs::create_dir_all(shadow)?;
@@ -220,6 +304,8 @@ pub fn pep517_policy(
 ) -> Result<Policy> {
     let mut p = Policy::base();
     p.read_exec.extend(python_prefixes(python)?);
+    // Rust-backed packages (maturin, setuptools-rust) run cargo and rustc.
+    p.add_rust_toolchain(tc);
     p.read.push(std::fs::canonicalize(src)?);
     std::fs::create_dir_all(out)?;
     p.write.push(std::fs::canonicalize(out)?);
@@ -230,7 +316,7 @@ pub fn pep517_policy(
 /// source into the private TMPDIR (the source itself is read-only), imports the
 /// build backend and calls `build_wheel`.
 pub const PEP517_FRONTEND: &str = r#"
-import importlib, json, os, shutil, sys, tarfile, zipfile
+import importlib, json, os, shutil, sys, sysconfig, tarfile, zipfile
 try:
     import tomllib
 except ImportError:  # Python < 3.11
@@ -249,6 +335,9 @@ if os.path.isfile(src):
 else:
     shutil.copytree(src, work, symlinks=True)
 os.chdir(work)
+# Backends run tools installed next to them (maturin, meson, cython), as they
+# do under pip and build, which put the build environment's scripts on PATH.
+os.environ["PATH"] = sysconfig.get_path("scripts") + os.pathsep + os.environ.get("PATH", "")
 cfg = {}
 if os.path.exists("pyproject.toml") and tomllib:
     with open("pyproject.toml", "rb") as f:

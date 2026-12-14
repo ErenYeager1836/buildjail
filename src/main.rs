@@ -138,6 +138,10 @@ enum Pep517Cmd {
     /// Print `[build-system].requires` so they can be installed beforehand,
     /// outside the sandbox.
     Requires { source: PathBuf },
+    /// Print the PEP 517 frontend script `wheel` runs in the sandbox, so a
+    /// build can be reproduced outside it (the package scan's baseline does).
+    #[command(hide = true)]
+    Frontend,
 }
 
 /// Cargo runs `$RUSTC_WRAPPER /path/to/rustc args...`. Recognise that form so
@@ -204,6 +208,10 @@ fn real_main() -> Result<i32> {
         Cmd::RustcWrapper { common, rustc } => {
             let policy = modes::rustc_wrapper_policy(&rustc[1..], &common.grants(), &tc)?;
             execute(&rustc, policy, &common)
+        }
+        Cmd::Pep517(Pep517Cmd::Frontend) => {
+            print!("{}", modes::PEP517_FRONTEND);
+            Ok(0)
         }
         Cmd::Pep517(Pep517Cmd::Requires { source }) => {
             for r in modes::pep517_requires(&source)? {

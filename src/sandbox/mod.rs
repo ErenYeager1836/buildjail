@@ -10,8 +10,9 @@
 mod landlock_rules;
 pub mod seccomp;
 
+use crate::audit::{self, AuditLog};
 use crate::env;
-use crate::policy::{Policy, Require};
+use crate::policy::{Policy, Require, Toolchain};
 use crate::probe::Capabilities;
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
@@ -23,6 +24,8 @@ use std::process::Command;
 #[derive(Debug, Clone)]
 pub struct Options {
     pub require: Require,
+    /// Record what the policy refused (see [`crate::audit`]).
+    pub audit: bool,
 }
 
 /// What was enforced for one run. Printed with `--report`.
@@ -43,6 +46,9 @@ pub struct Report {
     pub read: Vec<PathBuf>,
     pub write: Vec<PathBuf>,
     pub exit_code: i32,
+    /// Present when the run was audited.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audit: Option<AuditLog>,
 }
 
 /// Debug builds only: `BUILDJAIL_TEST_DISABLE_LAYERS=netns,seccomp` turns
@@ -185,10 +191,19 @@ pub fn run(
         None
     };
     let filters = if caps.seccomp && !off.contains(&"seccomp") {
-        Some(seccomp::build(&policy, caps, false).context("building seccomp filter")?)
+        Some(seccomp::build(&policy, caps, opts.audit).context("building seccomp filter")?)
     } else {
         None
     };
+    let mut supervisor = if opts.audit {
+        audit::check_supported(caps, filters.is_some())?;
+        let rules = audit::Rules::new(&policy, caps, &Toolchain::from_env());
+        Some(audit::Supervisor::start(rules)?)
+    } else {
+        None
+    };
+    let audit_sock = supervisor.as_ref().map(|s| s.child_sock);
+    let notify_prog = audit::notify_program();
     let use_netns = caps.netns && !policy.network && !off.contains(&"netns");
     let uid = unsafe { libc::getuid() };
     let gid = unsafe { libc::getgid() };
@@ -229,6 +244,11 @@ pub fn run(
                     return Err(std::io::Error::last_os_error());
                 }
             }
+            // The notification filter first: once the main filters are in,
+            // seccomp() itself may still run, but keep the order obvious.
+            if let Some(sock) = audit_sock {
+                audit::install_in_child(&notify_prog, sock)?;
+            }
             seccomp::install(&programs)?;
             Ok(())
         });
@@ -238,13 +258,25 @@ pub fn run(
     if reap {
         become_subreaper();
     }
-    let mut child = cmd
-        .spawn()
-        .with_context(|| format!("starting {}", program.to_string_lossy()))?;
+    let spawned = cmd.spawn();
+    if let Some(s) = supervisor.as_mut() {
+        s.close_child_end();
+    }
+    let mut child = match spawned {
+        Ok(c) => c,
+        Err(e) => {
+            if let Some(s) = supervisor.take() {
+                s.finish();
+            }
+            let _ = std::fs::remove_dir_all(&tmp);
+            return Err(e).with_context(|| format!("starting {}", program.to_string_lossy()));
+        }
+    };
     let status = child.wait()?;
     if reap {
         reap_descendants();
     }
+    let audit_log = supervisor.map(|s| s.finish());
     let _ = std::fs::remove_dir_all(&tmp);
 
     let exit_code = status
@@ -291,6 +323,7 @@ pub fn run(
         read: policy.read,
         write: policy.write,
         exit_code,
+        audit: audit_log,
     })
 }
 

@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Added
+
+- `--audit FILE`: record every access the jail refused, with the package that
+  tried it, flag credential paths, and suggest a policy for the rest. The jail
+  stays fully enforced (seccomp user notification; see docs/DESIGN.md § 6).
+
 ### Fixed
 
 - `--allow-network` and `network = true` could not open connections on kernels

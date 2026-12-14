@@ -123,6 +123,29 @@ $ buildjail run --write ./out -- make
 $ buildjail run --report - -- ./configure     # print what was enforced
 ```
 
+## See why a build was refused
+
+Add `--audit FILE` to any mode. The jail stays fully enforced; buildjail records
+each access it refused, names the package that tried it, and suggests a policy for
+the legitimate ones:
+
+```console
+$ buildjail run --cargo --audit audit.json -- cargo build --offline
+buildjail audit: 2 accesses were refused (2 distinct)
+  1 touched credential locations. Treat the package as suspicious.
+  read        /home/you/.ssh/id_ed25519  [sneaky-sys build script]  CREDENTIAL
+  socket      AF_INET stream (TCP)  [sneaky-sys build script]
+
+If these accesses are legitimate, this policy would allow them (review first):
+
+  [package.sneaky-sys]
+  # review: lets this step reach the network
+  network = true
+```
+
+Credential paths are never suggested. `audit.json` has every refusal with counts.
+How it works: [docs/DESIGN.md § 6](docs/DESIGN.md#6-audit-mode).
+
 ## When a build needs more
 
 Grant it narrowly, per package, in `~/.config/buildjail/config.toml` (or a file
@@ -181,7 +204,6 @@ and `benches/build.sh <project>`. Full numbers in [BENCHMARKS.md](BENCHMARKS.md)
 
 ## Roadmap
 
-- Audit mode that records what a build touched and suggests a policy.
 - Mount and PID namespaces where available.
 - A scan of the top 5,000 crates and sdists under the default policy.
 - A GitHub Action.

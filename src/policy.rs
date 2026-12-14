@@ -94,8 +94,25 @@ impl Policy {
     /// Paths that are never granted, even if a profile or policy asks for them.
     /// This guards against an over-broad grant such as `read = ["~"]`.
     pub fn check_sensitive(&self, toolchain: &Toolchain) -> Result<()> {
+        let forbidden = Self::sensitive_paths(toolchain);
+        for granted in self.read.iter().chain(&self.read_exec).chain(&self.write) {
+            for f in &forbidden {
+                if f.starts_with(granted) {
+                    bail!(
+                        "policy grants {} which would expose {}; grant narrower paths instead",
+                        granted.display(),
+                        f.display()
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Credential locations no policy may grant.
+    pub fn sensitive_paths(toolchain: &Toolchain) -> Vec<PathBuf> {
         let home = &toolchain.home;
-        let forbidden: Vec<PathBuf> = [
+        [
             ".ssh",
             ".aws",
             ".gnupg",
@@ -115,19 +132,7 @@ impl Policy {
             toolchain.cargo_home.join("credentials.toml"),
             toolchain.cargo_home.join("credentials"),
         ])
-        .collect();
-        for granted in self.read.iter().chain(&self.read_exec).chain(&self.write) {
-            for f in &forbidden {
-                if f.starts_with(granted) {
-                    bail!(
-                        "policy grants {} which would expose {}; grant narrower paths instead",
-                        granted.display(),
-                        f.display()
-                    );
-                }
-            }
-        }
-        Ok(())
+        .collect()
     }
 }
 

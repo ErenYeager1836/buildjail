@@ -462,3 +462,109 @@ fn landlock_abi() -> i32 {
     let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
     v["landlock_abi"].as_i64().unwrap() as i32
 }
+
+// ---- T18: audit mode ----------------------------------------------------------
+
+/// Audit mode moves socket() and connect() from the seccomp filter to the
+/// supervisor. It must refuse exactly what the plain jail refuses.
+#[test]
+fn t18_audit_mode_enforces_the_same_policy() {
+    let w = World::new("t18");
+    let (_l, tcp) = listener();
+    let udp_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let udp = udp_sock.local_addr().unwrap().to_string();
+    let agent = w.root.join("agent.sock");
+    let _a = UnixListener::bind(&agent).unwrap();
+    let dg = w.root.join("log.sock");
+    let _d = UnixDatagram::bind(&dg).unwrap();
+    let audit = s(&w.root.join("audit.json"));
+    let flags = ["--audit", audit.as_str()];
+    let actions: Vec<Vec<String>> = vec![
+        vec!["read".into(), s(&w.home().join(".ssh/id_ed25519"))],
+        vec!["write".into(), s(&w.home().join(".bashrc"))],
+        vec!["tcp".into(), tcp.clone()],
+        vec!["udp".into(), udp],
+        vec!["unix".into(), s(&agent)],
+        vec!["unix-dgram".into(), s(&dg)],
+        vec!["environ".into(), "parent".into()],
+        vec!["ptrace".into(), "parent".into()],
+    ];
+    for a in &actions {
+        let a: Vec<&str> = a.iter().map(String::as_str).collect();
+        assert_denied(&w.jailed_args(&flags, &a));
+    }
+    // The same with the network allowed: TCP works, local sockets do not.
+    let net = ["--allow-network", "--audit", audit.as_str()];
+    assert_allowed(&w.jailed_args(&net, &["tcp", &tcp]));
+    assert_denied(&w.jailed_args(&net, &["unix", &s(&agent)]));
+    // And a normal step still works.
+    assert_allowed(&w.jailed_args(&flags, &["write", &s(&w.out().join("ok"))]));
+}
+
+#[test]
+fn t18_audit_records_what_was_refused() {
+    let w = World::new("t18b");
+    let (_l, tcp) = listener();
+    let audit = w.root.join("audit.json");
+    let key = w.home().join(".ssh/id_ed25519");
+    let o = w
+        .cmd(JAIL)
+        .args(["run", "--audit"])
+        .arg(&audit)
+        .arg("--read-exec")
+        .arg(Path::new(PROBE).parent().unwrap())
+        .args(["--", "sh", "-c"])
+        .arg(format!(
+            "cat {} ; cat /no/such/file ; exec {} tcp {}",
+            key.display(),
+            PROBE,
+            tcp
+        ))
+        .output()
+        .unwrap();
+    assert_denied(&o);
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    assert!(stderr.contains("CREDENTIAL"), "{stderr}");
+    let log: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&audit).unwrap()).unwrap();
+    let refused = log["refused"].as_array().unwrap();
+    let has = |op: &str, target: &str| {
+        refused
+            .iter()
+            .any(|r| r["op"] == op && r["target"].as_str().unwrap().contains(target))
+    };
+    assert!(has("read", ".ssh/id_ed25519"), "{log:#}");
+    assert!(has("socket", "AF_INET"), "{log:#}");
+    // Missing files fail with ENOENT, not a refusal, and are not reported.
+    assert!(!has("read", "/no/such/file"), "{log:#}");
+    let cred = refused
+        .iter()
+        .find(|r| r["op"] == "read")
+        .map(|r| r["credential"] == true);
+    assert_eq!(cred, Some(true));
+    assert!(!log["suggested_policy"].as_str().unwrap().contains(".ssh"));
+}
+
+#[test]
+fn t18_clean_step_reports_nothing() {
+    let w = World::new("t18c");
+    let audit = w.root.join("audit.json");
+    let o = w
+        .cmd(JAIL)
+        .args(["run", "--audit"])
+        .arg(&audit)
+        .arg("--write")
+        .arg(w.out())
+        .args(["--", "sh", "-c"])
+        .arg(format!(
+            "ls /usr/bin >/dev/null && echo hi > {}/x",
+            w.out().display()
+        ))
+        .output()
+        .unwrap();
+    assert_allowed(&o);
+    let log: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&audit).unwrap()).unwrap();
+    assert_eq!(log["refused_total"], 0, "{log:#}");
+    assert!(log["calls_seen"].as_u64().unwrap() > 0);
+}

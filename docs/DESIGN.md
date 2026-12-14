@@ -193,22 +193,61 @@ Policy is data, not code, so it can be shared, reviewed in a PR, and later
 published as a community allowlist. Grants that would expose a known credential
 path (`~`, `~/.cargo`, `~/.ssh`, ...) are refused outright.
 
-## 6. Audit mode *(planned)*
+## 6. Audit mode
 
-`buildjail audit -- <cmd>` runs with the same layout but observes instead of
-denying. It uses seccomp user notification (`SECCOMP_RET_USER_NOTIF` with
-`SECCOMP_USER_NOTIF_FLAG_CONTINUE`) on `openat`, `execve`, `connect`, `socket` and
-`unlink`-family calls, reads the path argument from the target's memory and logs it
-as JSON lines. Audit mode is explicitly not a security boundary (the target can race
-the path read), which is fine because it denies nothing. On kernels with Landlock
-audit logging (6.15+), enforce mode also links each denial to the package that
-caused it, so a failed build prints "openssl-sys build.rs tried to read
-/usr/include/openssl/ssl.h; add `read = [...]` under [package.openssl-sys]".
+`--audit FILE` (on every mode; a directory collects one file per step, and
+`RUSTC_WRAPPER=buildjail` reads it from `$BUILDJAIL_AUDIT`) keeps
+the jail fully enforced and records every access it refused, so a failed build says
+why it failed:
+
+```console
+$ buildjail run --cargo --audit audit.json -- cargo build --offline
+buildjail audit: 2 accesses were refused (2 distinct)
+  1 touched credential locations. Treat the package as suspicious.
+  read        /home/you/.ssh/id_ed25519  [sneaky-sys build script]  CREDENTIAL
+  socket      AF_INET stream (TCP)  [sneaky-sys build script]
+```
+
+followed by a policy file that would allow the non-credential ones. An earlier plan
+was an "observe, don't deny" mode; enforcing while recording is safer, because
+audit mode is then safe to run on code you do not trust, which is exactly when
+you want to know what it tried.
+
+Landlock reports its own denials only to the kernel audit log, which needs root. So
+buildjail adds a third seccomp filter that returns `SECCOMP_RET_USER_NOTIF` for the
+file-creating and file-opening calls (`openat`, `openat2`, `execve`, `execveat`,
+`mkdirat`, `unlinkat`, `renameat2`, `linkat`, `symlinkat`, `mknodat`, `truncate`
+and their legacy x86-64 forms) and for `socket` and `connect`. The child installs it
+after Landlock and passes the listener fd to a supervisor thread in buildjail over
+a socket pair before `execve`.
+
+- **File calls** are answered with `SECCOMP_USER_NOTIF_FLAG_CONTINUE`: the kernel
+  runs them unchanged and Landlock still decides. The supervisor reads the path from
+  the step's memory (`process_vm_readv`), resolves it against the step's cwd or
+  dirfd (and `/proc/self` against the step, not itself), and checks it against the
+  same rules Landlock was given. If Landlock will refuse it, it is recorded. The
+  step can race the path read, which can only make the *log* wrong, never the
+  decision. Missing files are skipped: they fail with `ENOENT` before Landlock is
+  asked, and `PATH` lookups try many.
+- **socket and connect** are removed from the main seccomp filter in audit mode and
+  decided by the supervisor with the same rules (`socket`'s domain and type are
+  registers, so there is no race). Addresses read from memory are only logged.
+- **Fail closed.** If the supervisor stops answering, the kernel fails every
+  notified call with `ENOSYS`.
+- **Attribution.** The supervisor reads `CARGO_PKG_NAME` and the executable of the
+  calling process, so whole-build mode still says which package's build script or
+  rustc run (and so which proc macros) did it.
+- **Suggestions** group refused reads by directory, per package, and never suggest
+  a grant that `check_sensitive` would refuse. Credential paths are listed as such
+  and never suggested.
+
+Cost: one round trip per watched call. See [BENCHMARKS.md](../BENCHMARKS.md).
 
 ## 7. Architecture
 
 ```
 src/
+├── audit.rs            audit mode: notification filter, supervisor, suggestions
 ├── main.rs             CLI: run, cargo-runner, rustc-wrapper (also auto-detected), pep517, doctor
 ├── modes.rs            the policy for each entry point; PEP 517 frontend
 ├── policy.rs           Policy, buildjail.toml schema, merge, sensitive-path guard

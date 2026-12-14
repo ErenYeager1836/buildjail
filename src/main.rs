@@ -46,6 +46,12 @@ struct Common {
     /// Write a JSON report of what was enforced to this file ("-" for stderr).
     #[arg(long, value_name = "FILE")]
     report: Option<PathBuf>,
+    /// Record every access the policy refused, write it as JSON to this file
+    /// ("-" for stderr; for a directory, one file per step) and print a
+    /// summary with a suggested policy. The jail stays fully enforced.
+    /// `RUSTC_WRAPPER=buildjail` reads it from $BUILDJAIL_AUDIT.
+    #[arg(long, value_name = "FILE")]
+    audit: Option<PathBuf>,
 }
 
 impl Common {
@@ -67,6 +73,7 @@ impl Common {
             } else {
                 Require::Strict
             },
+            audit: self.audit.is_some(),
         }
     }
 }
@@ -112,6 +119,7 @@ enum Cmd {
 }
 
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)] // parsed once
 enum Pep517Cmd {
     /// Build a wheel from an sdist or source tree, offline.
     Wheel {
@@ -157,7 +165,10 @@ fn real_main() -> Result<i32> {
     let args: Vec<OsString> = std::env::args_os().collect();
     if is_rustc_wrapper_call(&args) {
         let tc = Toolchain::from_env();
-        let common = Common::default();
+        let common = Common {
+            audit: std::env::var_os("BUILDJAIL_AUDIT").map(PathBuf::from),
+            ..Common::default()
+        };
         let policy = modes::rustc_wrapper_policy(&args[2..], &common.grants(), &tc)?;
         return execute(&args[1..], policy, &common);
     }
@@ -231,6 +242,25 @@ fn execute(argv: &[OsString], policy: buildjail::policy::Policy, common: &Common
     let report = sandbox::run(argv, policy, &caps, &common.options())?;
     if let Some(path) = &common.report {
         write_report(path, &report)?;
+    }
+    if let (Some(path), Some(log)) = (&common.audit, &report.audit) {
+        let json = serde_json::to_string_pretty(log)?;
+        // A directory collects one file per step (cargo-runner, rustc-wrapper).
+        let file;
+        let path = if path.is_dir() {
+            let who = std::env::var("CARGO_PKG_NAME").unwrap_or_else(|_| "step".into());
+            file = path.join(format!("{who}-{}.json", std::process::id()));
+            &file
+        } else {
+            path
+        };
+        if path == Path::new("-") {
+            eprintln!("{json}");
+        } else {
+            std::fs::write(path, json + "\n")
+                .with_context(|| format!("writing {}", path.display()))?;
+        }
+        eprint!("{}", buildjail::audit::summary(log));
     }
     Ok(report.exit_code)
 }

@@ -7,6 +7,11 @@
 - `--audit FILE`: record every access the jail refused, with the package that
   tried it, flag credential paths, and suggest a policy for the rest. The jail
   stays fully enforced (seccomp user notification; see docs/DESIGN.md § 6).
+- A GitHub Action (`action.yml`) that runs a build in the jail, writes the
+  refusals and a suggested policy to the job summary, and fails on any attempt
+  to read a credential location.
+- `scan/`: scripts that build the most-downloaded crates and PyPI sdists with
+  and without the jail, and the results (see SCAN.md).
 
 ### Fixed
 

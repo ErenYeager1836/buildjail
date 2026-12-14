@@ -146,6 +146,23 @@ If these accesses are legitimate, this policy would allow them (review first):
 Credential paths are never suggested. `audit.json` has every refusal with counts.
 How it works: [docs/DESIGN.md § 6](docs/DESIGN.md#6-audit-mode).
 
+## In GitHub Actions
+
+```yaml
+- uses: ErenYeager1836/buildjail@main  # pin a commit SHA in real use
+  with:
+    run: cargo build --offline --locked
+```
+
+The action builds buildjail (cached), runs `cargo fetch --locked` outside the jail,
+then runs your command with every build script and proc macro jailed. The job
+summary lists what was refused, with a suggested policy, and the step fails if
+anything tried to read a credential location even when the build passed. Inputs:
+`run`, `mode` (`cargo` or `plain`), `fetch`, `working-directory`, `args` (extra
+`buildjail run` flags such as `--policy .github/buildjail.toml`) and
+`fail-on-credential-access`. Outputs: `audit-file`, `refused`, `credential`.
+See [action.yml](action.yml).
+
 ## When a build needs more
 
 Grant it narrowly, per package, in `~/.config/buildjail/config.toml` (or a file
@@ -206,7 +223,6 @@ and `benches/build.sh <project>`. Full numbers in [BENCHMARKS.md](BENCHMARKS.md)
 
 - Mount and PID namespaces where available.
 - A scan of the top 5,000 crates and sdists under the default policy.
-- A GitHub Action.
 - macOS (Seatbelt) and Windows (AppContainer) backends, designed in
   [docs/DESIGN.md](docs/DESIGN.md#10-macos-and-windows-design-only-not-in-the-mvp).
 - Upstream integration: drafts for [Cargo](docs/upstream/cargo-host-runner.md) and

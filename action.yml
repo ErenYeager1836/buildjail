@@ -1,0 +1,146 @@
+name: buildjail
+description: >-
+  Run a build with every build script, proc macro and PEP 517 backend jailed:
+  no network, no access to secrets. Reports what the jail refused.
+author: ErenYeager1836
+branding:
+  icon: shield
+  color: gray-dark
+
+inputs:
+  run:
+    description: Shell command to run in the jail, e.g. `cargo build --offline --locked`.
+    required: true
+  mode:
+    description: >-
+      `cargo` (shadow CARGO_HOME without credentials, writable target dir;
+      runs `cargo fetch` first unless `fetch` is false) or `plain`.
+    default: cargo
+  fetch:
+    description: In `cargo` mode, run `cargo fetch --locked` outside the jail first.
+    default: "true"
+  working-directory:
+    description: Directory to run in.
+    default: .
+  args:
+    description: >-
+      Extra `buildjail run` flags, space-separated, e.g.
+      `--write out --policy .github/buildjail.toml`.
+    default: ""
+  fail-on-credential-access:
+    description: >-
+      Fail the step if anything tried to read a credential location
+      (~/.ssh, ~/.aws, ~/.cargo/credentials.toml, ...), even if the build passed.
+    default: "true"
+
+outputs:
+  audit-file:
+    description: Path of the JSON audit log.
+    value: ${{ steps.run.outputs.audit-file }}
+  refused:
+    description: Number of distinct refused accesses.
+    value: ${{ steps.summary.outputs.refused }}
+  credential:
+    description: Number of distinct refused accesses to credential locations.
+    value: ${{ steps.summary.outputs.credential }}
+
+runs:
+  using: composite
+  steps:
+    - name: Fingerprint buildjail source
+      id: key
+      shell: bash
+      run: |
+        cd "$GITHUB_ACTION_PATH"
+        sum=$(find src Cargo.toml Cargo.lock -type f -print0 | sort -z | xargs -0 sha256sum | sha256sum | cut -c1-16)
+        echo "key=buildjail-${RUNNER_OS}-${RUNNER_ARCH}-${sum}" >> "$GITHUB_OUTPUT"
+
+    - name: Cache buildjail
+      id: cache
+      uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+      with:
+        path: ~/.buildjail-action/bin
+        key: ${{ steps.key.outputs.key }}
+
+    - name: Build buildjail
+      if: steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        KEY: ${{ steps.key.outputs.key }}
+      run: |
+        # A second use in the same job finds the binary already built.
+        if [ "$(cat ~/.buildjail-action/bin/.key 2>/dev/null)" = "$KEY" ]; then exit 0; fi
+        cargo install --locked --path "$GITHUB_ACTION_PATH" --root ~/.buildjail-action
+        echo "$KEY" > ~/.buildjail-action/bin/.key
+
+    - name: Check the kernel
+      shell: bash
+      run: ~/.buildjail-action/bin/buildjail doctor
+
+    - name: Fetch dependencies (outside the jail)
+      if: inputs.mode == 'cargo' && inputs.fetch == 'true'
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      run: cargo fetch --locked
+
+    - name: Build in the jail
+      id: run
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        BJ_RUN: ${{ inputs.run }}
+        BJ_MODE: ${{ inputs.mode }}
+        BJ_ARGS: ${{ inputs.args }}
+      run: |
+        audit="$RUNNER_TEMP/buildjail-audit.json"
+        echo "audit-file=$audit" >> "$GITHUB_OUTPUT"
+        read -ra extra <<< "$BJ_ARGS"
+        mode=()
+        case "$BJ_MODE" in
+          cargo) mode=(--cargo) ;;
+          plain) ;;
+          *) echo "::error::mode must be 'cargo' or 'plain', not '$BJ_MODE'"; exit 2 ;;
+        esac
+        ~/.buildjail-action/bin/buildjail run "${mode[@]}" --audit "$audit" "${extra[@]}" \
+          -- bash -c "$BJ_RUN"
+
+    - name: Report
+      id: summary
+      if: always() && steps.run.outputs.audit-file != ''
+      shell: bash
+      env:
+        AUDIT: ${{ steps.run.outputs.audit-file }}
+        FAIL_ON_CREDENTIAL: ${{ inputs.fail-on-credential-access }}
+      run: |
+        if [ ! -s "$AUDIT" ]; then
+          echo "refused=0" >> "$GITHUB_OUTPUT"; echo "credential=0" >> "$GITHUB_OUTPUT"; exit 0
+        fi
+        refused=$(jq '.refused | length' "$AUDIT")
+        cred=$(jq '[.refused[] | select(.credential)] | length' "$AUDIT")
+        echo "refused=$refused" >> "$GITHUB_OUTPUT"
+        echo "credential=$cred" >> "$GITHUB_OUTPUT"
+        {
+          echo "### buildjail"
+          echo
+          if [ "$refused" -eq 0 ]; then
+            echo "Nothing was refused ($(jq .calls_seen "$AUDIT") calls checked)."
+          else
+            echo "$refused distinct access(es) refused, $cred to credential locations."
+            echo
+            echo "| op | target | by | count |"
+            echo "|---|---|---|---|"
+            jq -r '.refused[:50][] | "| \(.op) | `\(.target | gsub("\\|"; "\\\\|"))`\(if .credential then " **credential**" else "" end) | \(.by) | \(.count) |"' "$AUDIT"
+            if [ -n "$(jq -r .suggested_policy "$AUDIT")" ]; then
+              echo
+              echo "Policy that would allow the non-credential accesses (review before use):"
+              echo
+              echo '```toml'
+              jq -r .suggested_policy "$AUDIT"
+              echo '```'
+            fi
+          fi
+        } >> "$GITHUB_STEP_SUMMARY"
+        if [ "$cred" -gt 0 ]; then
+          jq -r '.refused[] | select(.credential) | "::error title=buildjail::\(.by) tried to \(.op) \(.target)"' "$AUDIT"
+          if [ "$FAIL_ON_CREDENTIAL" = "true" ]; then exit 1; fi
+        fi

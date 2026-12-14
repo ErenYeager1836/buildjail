@@ -101,13 +101,15 @@ def build_system(sdist: Path) -> dict:
         return {}
 
 
-def has_cargo_lock(sdist: Path) -> bool:
+def has_cargo_manifest(sdist: Path) -> bool:
     """Rust-backed (maturin, setuptools-rust): needs `--cargo-fetch`."""
     if sdist.suffix == ".zip":
         with zipfile.ZipFile(sdist) as z:
-            return any(n.endswith("/Cargo.lock") for n in z.namelist())
-    with tarfile.open(sdist) as t:
-        return any(n.endswith("/Cargo.lock") for n in t.getnames())
+            names = z.namelist()
+    else:
+        with tarfile.open(sdist) as t:
+            names = t.getnames()
+    return any(n.endswith("/Cargo.toml") and n.count("/") <= 5 for n in names)
 
 
 def run(cmd, cwd=None, env=None, timeout=600):
@@ -190,7 +192,7 @@ def scan_one(pkg: dict, work: Path, jail: str, python: str, frontend: str, timeo
         return res
 
     audit = d / "audit.json"
-    rust = has_cargo_lock(sdist)
+    rust = has_cargo_manifest(sdist)
     res["rust"] = rust
     j = run([jail, "pep517", "wheel", "--python", py, "--out", str(d / "out-jail"),
              "--audit", str(audit), *(["--cargo-fetch"] if rust else []), str(sdist)],

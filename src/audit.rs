@@ -639,10 +639,14 @@ fn identify(pid: u32) -> (String, Option<String>) {
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "?".into());
     let environ = std::fs::read(format!("/proc/{pid}/environ")).unwrap_or_default();
-    let pkg = environ
-        .split(|b| *b == 0)
-        .find_map(|kv| kv.strip_prefix(b"CARGO_PKG_NAME="))
-        .map(|v| String::from_utf8_lossy(v).into_owned());
+    let var = |name: &[u8]| {
+        environ
+            .split(|b| *b == 0)
+            .find_map(|kv| kv.strip_prefix(name))
+            .map(|v| String::from_utf8_lossy(v).into_owned())
+    };
+    // Cargo's package, or the Python package `pep517 wheel` is building.
+    let pkg = var(b"CARGO_PKG_NAME=").or_else(|| var(b"BUILDJAIL_PACKAGE="));
     if exe == std::env::current_exe().unwrap_or_default() {
         // Between fork and exec the step still runs our binary.
         return ("buildjail (starting the step)".into(), pkg);

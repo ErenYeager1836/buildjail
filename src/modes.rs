@@ -112,29 +112,50 @@ pub fn cargo_fetch_source(src: &Path) -> Result<()> {
     } else {
         src.to_path_buf()
     };
-    let mut manifests = Vec::new();
-    find_files(&root, "Cargo.lock", 4, &mut manifests);
-    let mut fetched = 0;
-    for lock in manifests {
-        let manifest = lock.with_file_name("Cargo.toml");
-        if !manifest.exists() {
-            continue;
+    // Manifests with a lock file; failing that, the shallowest manifest (a
+    // package that does not ship its Cargo.lock, such as tiktoken).
+    let mut locks = Vec::new();
+    find_files(&root, "Cargo.lock", 4, &mut locks);
+    let mut manifests: Vec<PathBuf> = locks
+        .iter()
+        .map(|l| l.with_file_name("Cargo.toml"))
+        .filter(|m| m.exists())
+        .collect();
+    if manifests.is_empty() {
+        let mut all = Vec::new();
+        find_files(&root, "Cargo.toml", 4, &mut all);
+        all.sort_by_key(|m| m.components().count());
+        manifests.extend(all.into_iter().take(1));
+    }
+    if manifests.is_empty() {
+        eprintln!("buildjail: --cargo-fetch: no Cargo.toml in the source, nothing to fetch");
+    }
+    let extracted = src.is_file();
+    for manifest in manifests {
+        let fetch = |locked: bool| {
+            let mut c = std::process::Command::new("cargo");
+            c.current_dir("/").arg("fetch");
+            if locked {
+                c.arg("--locked");
+            }
+            c.arg("--manifest-path").arg(&manifest).status()
+        };
+        let mut ok = fetch(true).context("running cargo fetch")?.success();
+        if !ok && extracted {
+            // A stale or missing Cargo.lock in an sdist: resolve in our
+            // unpacked copy. The jailed build then resolves offline from the
+            // index entries this fetch cached.
+            eprintln!(
+                "buildjail: retrying cargo fetch without --locked for {}",
+                manifest.display()
+            );
+            ok = fetch(false).context("running cargo fetch")?.success();
         }
-        let status = std::process::Command::new("cargo")
-            .current_dir("/")
-            .args(["fetch", "--locked", "--manifest-path"])
-            .arg(&manifest)
-            .status()
-            .context("running cargo fetch")?;
-        if !status.success() {
+        if !ok {
             bail!("cargo fetch failed for {}", manifest.display());
         }
-        fetched += 1;
     }
     let _ = std::fs::remove_dir_all(&tmp);
-    if fetched == 0 {
-        bail!("--cargo-fetch: no Cargo.lock with a Cargo.toml found in the source");
-    }
     Ok(())
 }
 
@@ -309,7 +330,44 @@ pub fn pep517_policy(
     p.read.push(std::fs::canonicalize(src)?);
     std::fs::create_dir_all(out)?;
     p.write.push(std::fs::canonicalize(out)?);
-    finish(p, g, None, tc)
+    let pkg = python_package_name(src);
+    if let Some(name) = &pkg {
+        // Lets the audit log name the package (see audit::identify).
+        p.env_allow.push("BUILDJAIL_PACKAGE".into());
+        // SAFETY: single-threaded at this point.
+        unsafe { std::env::set_var("BUILDJAIL_PACKAGE", name) };
+    }
+    finish(p, g, pkg.as_deref(), tc)
+}
+
+/// The normalized (PEP 503) project name of an sdist or source tree, used to
+/// pick its `[package.<name>]` policy table.
+pub fn python_package_name(src: &Path) -> Option<String> {
+    let raw = if src.is_dir() {
+        let text = std::fs::read_to_string(src.join("pyproject.toml")).ok();
+        text.and_then(|t| toml::from_str::<toml::Value>(&t).ok())
+            .and_then(|v| v.get("project")?.get("name")?.as_str().map(String::from))
+            .or_else(|| src.file_name().map(|n| n.to_string_lossy().into_owned()))?
+    } else {
+        let file = src.file_name()?.to_string_lossy().into_owned();
+        let stem = file
+            .strip_suffix(".tar.gz")
+            .or_else(|| file.strip_suffix(".zip"))
+            .or_else(|| file.strip_suffix(".tgz"))
+            .unwrap_or(&file);
+        stem.rsplit_once('-').map_or(stem, |(n, _)| n).to_string()
+    };
+    let mut out = String::new();
+    for c in raw.chars() {
+        if matches!(c, '-' | '_' | '.') {
+            if !out.ends_with('-') {
+                out.push('-');
+            }
+        } else {
+            out.push(c.to_ascii_lowercase());
+        }
+    }
+    (!out.is_empty()).then_some(out)
 }
 
 /// The PEP 517 frontend run inside the sandbox. It unpacks or copies the
@@ -317,6 +375,10 @@ pub fn pep517_policy(
 /// build backend and calls `build_wheel`.
 pub const PEP517_FRONTEND: &str = r#"
 import importlib, json, os, shutil, sys, sysconfig, tarfile, zipfile
+# The build environment is read-only in the jail: do not try to cache bytecode
+# there (each refused write would show up in --audit).
+sys.dont_write_bytecode = True
+os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
 try:
     import tomllib
 except ImportError:  # Python < 3.11
@@ -426,6 +488,20 @@ mod tests {
                 .contains(&PathBuf::from("/w/target/debug/deps/librustversion-1.so"))
         );
         let _ = std::fs::remove_dir_all("/w");
+    }
+
+    #[test]
+    fn python_package_names_are_normalized() {
+        let n = |s: &str| python_package_name(Path::new(s));
+        assert_eq!(
+            n("/x/grpcio_tools-1.86.0.tar.gz").as_deref(),
+            Some("grpcio-tools")
+        );
+        assert_eq!(
+            n("/x/Zope.Interface-7.0.zip").as_deref(),
+            Some("zope-interface")
+        );
+        assert_eq!(n("/x/rpds_py-0.30.0.tar.gz").as_deref(), Some("rpds-py"));
     }
 
     #[test]

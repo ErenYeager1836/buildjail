@@ -252,6 +252,7 @@ fn real_main() -> Result<i32> {
             let argv: Vec<OsString> = vec![
                 python.into_os_string(),
                 "-I".into(),
+                "-B".into(),
                 "-c".into(),
                 modes::PEP517_FRONTEND.into(),
                 src.into_os_string(),

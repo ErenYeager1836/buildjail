@@ -38,6 +38,10 @@ v0.1, Linux only. Every enforced control has an escape test (see
 code yet. This is new security software: please read the threat model before relying
 on it, and report bypasses as described in [SECURITY.md](SECURITY.md).
 
+Tested on real packages: every one of the 496 top crates that builds normally also
+built in the jail, and so did 283 of the 285 top PyPI sdists that build normally.
+See [SCAN.md](SCAN.md) for the method, the two failures and what was refused.
+
 ## Install
 
 ```console
@@ -116,12 +120,15 @@ $ buildjail pep517 wheel --python .build-venv/bin/python --out dist sdists/somep
 buildjail acts as the PEP 517 frontend: it unpacks the sdist in a private temp dir,
 imports the backend and calls `build_wheel`. The source tree stays read-only, and
 the build environment's scripts (`maturin`, `meson`, `cython`) are on `PATH`.
+Python does not write bytecode caches into the jail, and `[package.<name>]` in your
+policy applies to the sdist's project name (normalized as in PEP 503).
 
 Rust-backed packages (maturin, setuptools-rust) also need their crates. Add
 `--cargo-fetch`: buildjail runs `cargo fetch --locked` for the sdist's Cargo
 manifests outside the jail (from `/`, so no config shipped in the sdist applies,
 and no build script runs), then builds offline with a `CARGO_HOME` that has no
-credentials:
+credentials. When an sdist has a stale `Cargo.lock`, or none, buildjail falls back
+to an unlocked fetch and says so:
 
 ```console
 $ buildjail pep517 wheel --cargo-fetch --python .build-venv/bin/python --out dist sdists/rpds_py-0.30.0.tar.gz
@@ -219,6 +226,7 @@ and `benches/build.sh <project>`. Full numbers in [BENCHMARKS.md](BENCHMARKS.md)
 | process start, `/bin/true` vs `buildjail run -- /bin/true` | 1.5 ms vs 4.9 ms (+3.3 ms) |
 | clean debug build of ripgrep, plain vs whole-command jail | 11.0 s vs 10.7 s (within noise) |
 | same with every build script jailed via `[host] runner` (nightly) | 9.0 s vs 9.2 s |
+| same, whole-command jail with `--audit` (15,043 calls checked) | 10.0 s vs 10.5 s |
 
 ## Not protected
 

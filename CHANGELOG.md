@@ -14,6 +14,10 @@
   setuptools-rust): fetch crates outside the jail, build offline inside.
 - `pep517 wheel` puts the build environment's scripts on `PATH` and lets the
   build run the Rust toolchain, so maturin, meson-python and Cython builds work.
+- `pep517 wheel` applies `[package.<name>]` policy using the sdist's normalized
+  project name, and stops Python writing bytecode caches inside the jail.
+- `--cargo-fetch` falls back to an unlocked fetch when an sdist ships a stale
+  `Cargo.lock` or none, and finds manifests when the lock is missing.
 - `scan/`: scripts that build the most-downloaded crates and PyPI sdists with
   and without the jail, and the results (see SCAN.md).
 

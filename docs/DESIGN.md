@@ -136,6 +136,13 @@ D-Bus, the Docker socket), buildjail denies `connect()` on `AF_UNIX` sockets wit
 seccomp. `socketpair()` still works, so pipes and jobserver-style IPC are fine. A
 build that legitimately talks to a local daemon must opt in with a policy entry.
 
+seccomp cannot read `connect()`'s address, so it cannot let a TCP connect through
+while refusing a Unix one. When a policy allows the network on such a kernel,
+buildjail refuses to *create* `AF_UNIX` sockets instead and leaves `connect()`
+alone. glibc's resolver then falls back from nss-resolve and nscd to plain DNS.
+(v0.1 refused `connect()` regardless, so `network = true` could not connect on
+any kernel older than 7.1; `t05_allow_network_really_allows_tcp` guards this.)
+
 ### 4.4 Capability detection and the run report
 
 At start, buildjail probes the Landlock ABI with `landlock_create_ruleset(NULL, 0,

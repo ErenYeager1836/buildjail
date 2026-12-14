@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- `--allow-network` and `network = true` could not open connections on kernels
+  without Landlock ABI 9 (before Linux 7.1), because seccomp refused every
+  `connect()`. With the network allowed, seccomp now refuses to create Unix
+  sockets instead, so local agents and daemons stay out of reach.
+
 ## 0.1.0 (unreleased)
 
 First release. Linux only.

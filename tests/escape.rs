@@ -83,9 +83,19 @@ impl World {
     }
 
     fn jailed_with(&self, layers_off: &[&str], action: &[&str]) -> Output {
+        self.jailed_full(layers_off, &[], action)
+    }
+
+    /// Run the probe inside the jail with extra `buildjail run` flags.
+    fn jailed_args(&self, flags: &[&str], action: &[&str]) -> Output {
+        self.jailed_full(&[], flags, action)
+    }
+
+    fn jailed_full(&self, layers_off: &[&str], flags: &[&str], action: &[&str]) -> Output {
         let probe_dir = Path::new(PROBE).parent().unwrap();
         let mut c = self.cmd(JAIL);
         c.arg("run")
+            .args(flags)
             .arg("--read-exec")
             .arg(probe_dir)
             .arg("--write")
@@ -287,6 +297,26 @@ fn t06_udp_send() {
     escape_blocked(&w, &["udp", &addr]);
     // UDP is not covered by Landlock before ABI 10; seccomp must hold alone.
     assert_denied(&w.jailed_with(&["netns", "landlock"], &["udp", &addr]));
+}
+
+#[test]
+fn t05_allow_network_really_allows_tcp() {
+    // Regression: on kernels without Landlock ABI 9, seccomp refused every
+    // connect(), so --allow-network (and `network = true`) could not connect.
+    let w = World::new("t05c");
+    let (_l, addr) = listener();
+    assert_allowed(&w.jailed_args(&["--allow-network"], &["tcp", &addr]));
+}
+
+#[test]
+fn t07_agent_socket_stays_closed_when_network_is_allowed() {
+    let w = World::new("t07d");
+    let path = w.root.join("agent.sock");
+    let _l = UnixListener::bind(&path).unwrap();
+    assert_denied(&w.jailed_args(&["--allow-network"], &["unix", &s(&path)]));
+    let dg = w.root.join("log.sock");
+    let _d = UnixDatagram::bind(&dg).unwrap();
+    assert_denied(&w.jailed_args(&["--allow-network"], &["unix-dgram", &s(&dg)]));
 }
 
 // ---- T7: local sockets -----------------------------------------------------

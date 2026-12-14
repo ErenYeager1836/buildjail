@@ -185,7 +185,7 @@ pub fn run(
         None
     };
     let filters = if caps.seccomp && !off.contains(&"seccomp") {
-        Some(seccomp::build(&policy, caps).context("building seccomp filter")?)
+        Some(seccomp::build(&policy, caps, false).context("building seccomp filter")?)
     } else {
         None
     };

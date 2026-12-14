@@ -6,6 +6,7 @@
 
 #![cfg(target_os = "linux")]
 
+pub mod audit;
 pub mod env;
 pub mod modes;
 pub mod policy;

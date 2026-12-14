@@ -35,3 +35,18 @@ beforehand, mean of 3 runs.
 The differences are within run-to-run noise. The per-step cost is small next to
 compile time, even when every one of ripgrep's rustc invocations goes through the
 jail.
+
+### Audit mode
+
+Same build, 2 runs each, in a later session (so compare within this table only):
+
+| mode | run 1 | run 2 |
+|------|-------|-------|
+| plain `cargo build` | 10.3 | 9.7 |
+| `buildjail run --cargo -- cargo build` | 11.7 | 9.1 |
+| same with `--audit` (15,043 file and socket calls checked) | 10.7 | 10.2 |
+
+Audit mode sends each watched call to a supervisor thread, which costs a few
+microseconds per call. On a compile-bound build that is lost in the noise. The
+package scan (see [SCAN.md](SCAN.md)) took 2,458 s for 285 PyPI builds without
+the jail and 2,594 s with the jail and audit on, about 5% more.

@@ -82,7 +82,21 @@ fn always_denied() -> Vec<(&'static str, i64)> {
     v
 }
 
-pub fn build(policy: &Policy, caps: &Capabilities) -> Result<Filters> {
+/// The socket-level refusals for a policy, as listed in the report. Shared by
+/// the seccomp filter and the audit supervisor, which emulates them.
+pub fn network_denials(policy: &Policy, caps: &Capabilities) -> Vec<&'static str> {
+    let unix_needs_seccomp = !policy.unix_connect && !caps.landlock_unix();
+    match (policy.network, unix_needs_seccomp) {
+        (false, true) => vec!["socket(non-AF_UNIX)", "connect"],
+        (false, false) => vec!["socket(non-AF_UNIX)"],
+        (true, true) => vec!["socket(AF_UNIX)"],
+        (true, false) => vec![],
+    }
+}
+
+/// Build the filters. With `audit`, socket() and connect() are left to the
+/// audit supervisor's notification filter, which refuses the same calls.
+pub fn build(policy: &Policy, caps: &Capabilities, audit: bool) -> Result<Filters> {
     let arch = arch()?;
     let mut rules: BTreeMap<i64, Vec<SeccompRule>> = BTreeMap::new();
     let mut denied: Vec<&'static str> = Vec::new();
@@ -106,18 +120,23 @@ pub fn build(policy: &Policy, caps: &Capabilities) -> Result<Filters> {
     );
     denied.push("clone(CLONE_NEWUSER)");
 
-    if !policy.network {
+    // Without Landlock ABI 9 (Linux 7.1) nothing but seccomp stops connect()
+    // to a named Unix socket such as ssh-agent, gpg-agent, D-Bus or
+    // /var/run/docker.sock.
+    let unix_needs_seccomp = !policy.unix_connect && !caps.landlock_unix();
+    let unix = libc::AF_UNIX as u64;
+
+    if !policy.network && !audit {
         // socket(): only AF_UNIX stream sockets may be created. Everything else
         // (AF_INET/AF_INET6 of any type, so UDP and DNS too, netlink, packet,
         // vsock, ...) fails. This covers what Landlock's TCP rules do not.
-        let unix = libc::AF_UNIX as u64;
         let mut socket_rules = vec![SeccompRule::new(vec![Cond::new(
             0,
             Len::Dword,
             Op::Ne,
             unix,
         )?])?];
-        if !policy.unix_connect && !caps.landlock_unix() {
+        if unix_needs_seccomp {
             // Datagram and seqpacket Unix sockets can send to a named socket
             // with sendmsg() without connect(); refuse to create them.
             for ty in [libc::SOCK_DGRAM, libc::SOCK_SEQPACKET, libc::SOCK_RAW] {
@@ -128,17 +147,32 @@ pub fn build(policy: &Policy, caps: &Capabilities) -> Result<Filters> {
             }
         }
         rules.insert(libc::SYS_socket, socket_rules);
-        denied.push("socket(non-AF_UNIX)");
+        if unix_needs_seccomp {
+            // Only Unix sockets exist in the jail, so refusing connect() refuses
+            // exactly the Unix connects. socketpair() still works, so pipes and
+            // in-process IPC are unaffected.
+            rules.insert(libc::SYS_connect, vec![]);
+        }
+    } else if policy.network && unix_needs_seccomp && !audit {
+        // The network is allowed, so connect() must work for TCP. seccomp cannot
+        // read connect()'s address argument, so it cannot tell a TCP connect
+        // from a connect to ssh-agent. Refuse to create Unix sockets instead;
+        // socketpair() still works. glibc's resolver falls back from
+        // nss-resolve and nscd to plain DNS.
+        rules.insert(
+            libc::SYS_socket,
+            vec![SeccompRule::new(vec![Cond::new(
+                0,
+                Len::Dword,
+                Op::Eq,
+                unix,
+            )?])?],
+        );
     }
-
-    if !policy.unix_connect && !caps.landlock_unix() {
-        // Without Landlock ABI 9 nothing else stops connect() to a named Unix
-        // socket such as ssh-agent, gpg-agent, D-Bus or /var/run/docker.sock.
-        // socketpair() still works, so pipes and in-process IPC are unaffected.
-        rules.insert(libc::SYS_connect, vec![]);
-        denied.push("connect");
-    }
-
+    // In audit mode the socket and connect rules move to the notification
+    // filter, where the supervisor refuses the same calls and records them
+    // (see crate::audit). The list of what is denied stays the same.
+    denied.extend(network_denials(policy, caps));
     let main = SeccompFilter::new(
         rules,
         SeccompAction::Allow,

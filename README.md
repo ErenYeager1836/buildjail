@@ -38,6 +38,10 @@ v0.1, Linux only. Every enforced control has an escape test (see
 code yet. This is new security software: please read the threat model before relying
 on it, and report bypasses as described in [SECURITY.md](SECURITY.md).
 
+Tested on real packages: every one of the 496 top crates that builds normally also
+built in the jail, and so did 283 of the 285 top PyPI sdists that build normally.
+See [SCAN.md](SCAN.md) for the method, the two failures and what was refused.
+
 ## Install
 
 ```console
@@ -114,7 +118,21 @@ $ buildjail pep517 wheel --python .build-venv/bin/python --out dist sdists/somep
 ```
 
 buildjail acts as the PEP 517 frontend: it unpacks the sdist in a private temp dir,
-imports the backend and calls `build_wheel`. The source tree stays read-only.
+imports the backend and calls `build_wheel`. The source tree stays read-only, and
+the build environment's scripts (`maturin`, `meson`, `cython`) are on `PATH`.
+Python does not write bytecode caches into the jail, and `[package.<name>]` in your
+policy applies to the sdist's project name (normalized as in PEP 503).
+
+Rust-backed packages (maturin, setuptools-rust) also need their crates. Add
+`--cargo-fetch`: buildjail runs `cargo fetch --locked` for the sdist's Cargo
+manifests outside the jail (from `/`, so no config shipped in the sdist applies,
+and no build script runs), then builds offline with a `CARGO_HOME` that has no
+credentials. When an sdist has a stale `Cargo.lock`, or none, buildjail falls back
+to an unlocked fetch and says so:
+
+```console
+$ buildjail pep517 wheel --cargo-fetch --python .build-venv/bin/python --out dist sdists/rpds_py-0.30.0.tar.gz
+```
 
 ### Anything else
 
@@ -122,6 +140,46 @@ imports the backend and calls `build_wheel`. The source tree stays read-only.
 $ buildjail run --write ./out -- make
 $ buildjail run --report - -- ./configure     # print what was enforced
 ```
+
+## See why a build was refused
+
+Add `--audit FILE` to any mode. The jail stays fully enforced; buildjail records
+each access it refused, names the package that tried it, and suggests a policy for
+the legitimate ones:
+
+```console
+$ buildjail run --cargo --audit audit.json -- cargo build --offline
+buildjail audit: 2 accesses were refused (2 distinct)
+  1 touched credential locations. Treat the package as suspicious.
+  read        /home/you/.ssh/id_ed25519  [sneaky-sys build script]  CREDENTIAL
+  socket      AF_INET stream (TCP)  [sneaky-sys build script]
+
+If these accesses are legitimate, this policy would allow them (review first):
+
+  [package.sneaky-sys]
+  # review: lets this step reach the network
+  network = true
+```
+
+Credential paths are never suggested. `audit.json` has every refusal with counts.
+How it works: [docs/DESIGN.md § 6](docs/DESIGN.md#6-audit-mode).
+
+## In GitHub Actions
+
+```yaml
+- uses: ErenYeager1836/buildjail@main  # pin a commit SHA in real use
+  with:
+    run: cargo build --offline --locked
+```
+
+The action builds buildjail (cached), runs `cargo fetch --locked` outside the jail,
+then runs your command with every build script and proc macro jailed. The job
+summary lists what was refused, with a suggested policy, and the step fails if
+anything tried to read a credential location even when the build passed. Inputs:
+`run`, `mode` (`cargo` or `plain`), `fetch`, `working-directory`, `args` (extra
+`buildjail run` flags such as `--policy .github/buildjail.toml`) and
+`fail-on-credential-access`. Outputs: `audit-file`, `refused`, `credential`.
+See [action.yml](action.yml).
 
 ## When a build needs more
 
@@ -168,6 +226,7 @@ and `benches/build.sh <project>`. Full numbers in [BENCHMARKS.md](BENCHMARKS.md)
 | process start, `/bin/true` vs `buildjail run -- /bin/true` | 1.5 ms vs 4.9 ms (+3.3 ms) |
 | clean debug build of ripgrep, plain vs whole-command jail | 11.0 s vs 10.7 s (within noise) |
 | same with every build script jailed via `[host] runner` (nightly) | 9.0 s vs 9.2 s |
+| same, whole-command jail with `--audit` (15,043 calls checked) | 10.0 s vs 10.5 s |
 
 ## Not protected
 
@@ -181,10 +240,8 @@ and `benches/build.sh <project>`. Full numbers in [BENCHMARKS.md](BENCHMARKS.md)
 
 ## Roadmap
 
-- Audit mode that records what a build touched and suggests a policy.
 - Mount and PID namespaces where available.
 - A scan of the top 5,000 crates and sdists under the default policy.
-- A GitHub Action.
 - macOS (Seatbelt) and Windows (AppContainer) backends, designed in
   [docs/DESIGN.md](docs/DESIGN.md#10-macos-and-windows-design-only-not-in-the-mvp).
 - Upstream integration: drafts for [Cargo](docs/upstream/cargo-host-runner.md) and

@@ -46,6 +46,12 @@ struct Common {
     /// Write a JSON report of what was enforced to this file ("-" for stderr).
     #[arg(long, value_name = "FILE")]
     report: Option<PathBuf>,
+    /// Record every access the policy refused, write it as JSON to this file
+    /// ("-" for stderr; for a directory, one file per step) and print a
+    /// summary with a suggested policy. The jail stays fully enforced.
+    /// `RUSTC_WRAPPER=buildjail` reads it from $BUILDJAIL_AUDIT.
+    #[arg(long, value_name = "FILE")]
+    audit: Option<PathBuf>,
 }
 
 impl Common {
@@ -67,6 +73,7 @@ impl Common {
             } else {
                 Require::Strict
             },
+            audit: self.audit.is_some(),
         }
     }
 }
@@ -112,6 +119,7 @@ enum Cmd {
 }
 
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)] // parsed once
 enum Pep517Cmd {
     /// Build a wheel from an sdist or source tree, offline.
     Wheel {
@@ -124,12 +132,21 @@ enum Pep517Cmd {
         /// requirements installed (see `buildjail pep517 requires`).
         #[arg(long, default_value = "python3")]
         python: PathBuf,
+        /// For Rust-backed packages (maturin, setuptools-rust): run
+        /// `cargo fetch` for the source's Cargo manifests outside the jail
+        /// first, then build offline with a credential-free CARGO_HOME.
+        #[arg(long)]
+        cargo_fetch: bool,
         /// The sdist (.tar.gz or .zip) or source directory.
         source: PathBuf,
     },
     /// Print `[build-system].requires` so they can be installed beforehand,
     /// outside the sandbox.
     Requires { source: PathBuf },
+    /// Print the PEP 517 frontend script `wheel` runs in the sandbox, so a
+    /// build can be reproduced outside it (the package scan's baseline does).
+    #[command(hide = true)]
+    Frontend,
 }
 
 /// Cargo runs `$RUSTC_WRAPPER /path/to/rustc args...`. Recognise that form so
@@ -157,7 +174,10 @@ fn real_main() -> Result<i32> {
     let args: Vec<OsString> = std::env::args_os().collect();
     if is_rustc_wrapper_call(&args) {
         let tc = Toolchain::from_env();
-        let common = Common::default();
+        let common = Common {
+            audit: std::env::var_os("BUILDJAIL_AUDIT").map(PathBuf::from),
+            ..Common::default()
+        };
         let policy = modes::rustc_wrapper_policy(&args[2..], &common.grants(), &tc)?;
         return execute(&args[1..], policy, &common);
     }
@@ -194,6 +214,10 @@ fn real_main() -> Result<i32> {
             let policy = modes::rustc_wrapper_policy(&rustc[1..], &common.grants(), &tc)?;
             execute(&rustc, policy, &common)
         }
+        Cmd::Pep517(Pep517Cmd::Frontend) => {
+            print!("{}", modes::PEP517_FRONTEND);
+            Ok(0)
+        }
         Cmd::Pep517(Pep517Cmd::Requires { source }) => {
             for r in modes::pep517_requires(&source)? {
                 println!("{r}");
@@ -204,20 +228,41 @@ fn real_main() -> Result<i32> {
             common,
             out,
             python,
+            cargo_fetch,
             source,
         }) => {
-            let policy = modes::pep517_policy(&source, &out, &python, &common.grants(), &tc)?;
+            let mut policy = modes::pep517_policy(&source, &out, &python, &common.grants(), &tc)?;
+            let mut shadow = None;
+            if cargo_fetch {
+                modes::cargo_fetch_source(&source)?;
+                let dir = std::env::temp_dir()
+                    .join(format!("buildjail-cargo-home-{}", std::process::id()));
+                let _ = std::fs::remove_dir_all(&dir);
+                modes::make_shadow_cargo_home(&tc, &dir)?;
+                modes::grant_offline_cargo(&mut policy, &tc, &dir)?;
+                // SAFETY: single-threaded at this point.
+                unsafe {
+                    std::env::set_var("CARGO_HOME", &dir);
+                    std::env::set_var("CARGO_NET_OFFLINE", "true");
+                }
+                shadow = Some(dir);
+            }
             let src = std::fs::canonicalize(&source)?;
             let out = std::fs::canonicalize(&out)?;
             let argv: Vec<OsString> = vec![
                 python.into_os_string(),
                 "-I".into(),
+                "-B".into(),
                 "-c".into(),
                 modes::PEP517_FRONTEND.into(),
                 src.into_os_string(),
                 out.into_os_string(),
             ];
-            execute(&argv, policy, &common)
+            let r = execute(&argv, policy, &common);
+            if let Some(dir) = shadow {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+            r
         }
         Cmd::Doctor { json } => {
             doctor(json);
@@ -231,6 +276,25 @@ fn execute(argv: &[OsString], policy: buildjail::policy::Policy, common: &Common
     let report = sandbox::run(argv, policy, &caps, &common.options())?;
     if let Some(path) = &common.report {
         write_report(path, &report)?;
+    }
+    if let (Some(path), Some(log)) = (&common.audit, &report.audit) {
+        let json = serde_json::to_string_pretty(log)?;
+        // A directory collects one file per step (cargo-runner, rustc-wrapper).
+        let file;
+        let path = if path.is_dir() {
+            let who = std::env::var("CARGO_PKG_NAME").unwrap_or_else(|_| "step".into());
+            file = path.join(format!("{who}-{}.json", std::process::id()));
+            &file
+        } else {
+            path
+        };
+        if path == Path::new("-") {
+            eprintln!("{json}");
+        } else {
+            std::fs::write(path, json + "\n")
+                .with_context(|| format!("writing {}", path.display()))?;
+        }
+        eprint!("{}", buildjail::audit::summary(log));
     }
     Ok(report.exit_code)
 }

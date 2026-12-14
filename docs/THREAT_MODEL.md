@@ -36,7 +36,7 @@ thread shows); kernel 0-days; code that runs later from the built artifact.
 | T4 | Read parent env or memory via `/proc/<ppid>` | Landlock denies ptrace-mode access to processes outside the domain; seccomp denies `ptrace` and `process_vm_readv`; pid ns hides them when available | Verified by escape test, not assumed |
 | T5 | Exfiltrate over TCP | netns (if available) + Landlock net (ABI 4+) + seccomp `socket()` family filter | None while seccomp holds |
 | T6 | Exfiltrate over UDP or DNS | seccomp denies `AF_INET`/`AF_INET6` sockets of any type | DNS via a local Unix-socket resolver (`systemd-resolved` varlink) blocked by T7 |
-| T7 | Use ssh-agent, gpg-agent, D-Bus keyring or Docker socket | Landlock ABI 9 `RESOLVE_UNIX`; otherwise seccomp denies `connect()` and datagram Unix sockets; mount ns (*planned*) hides `/run/user`, `/tmp`; `SSH_AUTH_SOCK` and friends scrubbed; Landlock ABI 6 scopes abstract sockets | On ABI < 6 without userns, abstract sockets are reachable only by `connect()`, which the fallback also denies |
+| T7 | Use ssh-agent, gpg-agent, D-Bus keyring or Docker socket | Landlock ABI 9 `RESOLVE_UNIX`; otherwise seccomp denies `connect()` and datagram Unix sockets (or, when the network is allowed, all Unix socket creation); mount ns (*planned*) hides `/run/user`, `/tmp`; `SSH_AUTH_SOCK` and friends scrubbed; Landlock ABI 6 scopes abstract sockets | On ABI < 6 without userns, abstract sockets are reachable only by `connect()`, which the fallback also denies |
 | T8 | Exfiltrate through a sibling process (write to a file another tool uploads) | Writes allowed only in the step's own output dir and private temp | Output dir content is still shipped: that is the artifact, out of scope |
 | T9 | Tamper with other crates' sources in `~/.cargo/registry/src` or other `OUT_DIR`s | Read-only grant on registry; host-runner mode grants write to own `OUT_DIR` only | Whole-command mode must grant `target/` write: documented as weaker |
 | T10 | Persist via `~/.bashrc`, autostart, git hooks | Home and `.git` not writable | None |
@@ -47,7 +47,7 @@ thread shows); kernel 0-days; code that runs later from the built artifact.
 | T15 | Exploit setuid binaries | `no_new_privs` makes setuid a no-op | None |
 | T16 | Inherited fds leak a socket or file | Close every fd except stdio and jobserver | Jobserver pipes are by design shared |
 | T17 | Downgrade: run on a kernel without Landlock and hope buildjail runs anyway | Fail closed unless `--allow-weaker`; report states active layers | User choice |
-| T18 | Abuse audit mode as an escape | Audit mode is labelled non-enforcing; CI action refuses audit mode unless asked | None |
+| T18 | Abuse audit mode as an escape | Audit mode stays fully enforced: file calls continue to Landlock unchanged; `socket`/`connect` are decided by the supervisor with the same rules, on register arguments only; if the supervisor stops answering, notified calls fail with `ENOSYS` | The step can race the supervisor's path read, which can falsify the *log*, never a decision |
 | T19 | Fill disk or fork-bomb (DoS) | `RLIMIT_NPROC`, `RLIMIT_FSIZE` optional limits; cgroup limits are future work | Availability only |
 | T20 | Side channels, timing, CPU-level leaks | Not addressed | Out of scope |
 | T21 | Read secrets from other processes' command lines (`/proc/<pid>/cmdline`) | Not ptrace-protected, so Landlock does not stop it | Open until the PID namespace (*planned*) lands; do not pass secrets as arguments |
@@ -73,5 +73,5 @@ ptrace and capability tests also run with layers switched off one at a time
 (`BUILDJAIL_TEST_DISABLE_LAYERS`, honoured only by debug builds) to show each layer
 holds alone.
 
-Verified today: T1–T7, T9–T15, T17, T22–T24. Not yet covered by a test: T8 (by
+Verified today: T1–T7, T9–T15, T17, T18, T22–T24. Not yet covered by a test: T8 (by
 design), T16, T18 (no audit mode yet), T19, T21.

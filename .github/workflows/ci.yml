@@ -66,6 +66,38 @@ jobs:
           test -x "$bin"
           sudo -E "$bin"
 
+  action:
+    # Exercises action.yml the way a user's workflow would.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Jailed build of the sample crate
+        id: clean
+        uses: ./
+        with:
+          working-directory: tests/fixtures/sample-crate
+          run: cargo build --offline --locked
+      - name: Plant a fake credential
+        run: mkdir -p ~/.ssh && echo fake-key > ~/.ssh/buildjail-ci-key
+      - name: A step that reads it is caught
+        id: hostile
+        continue-on-error: true
+        uses: ./
+        with:
+          mode: plain
+          run: cat ~/.ssh/buildjail-ci-key || true
+      - name: Check the outcomes
+        env:
+          CLEAN_CRED: ${{ steps.clean.outputs.credential }}
+          HOSTILE_OUTCOME: ${{ steps.hostile.outcome }}
+          HOSTILE_CRED: ${{ steps.hostile.outputs.credential }}
+        run: |
+          test "$CLEAN_CRED" = 0
+          test "$HOSTILE_OUTCOME" = failure
+          test "$HOSTILE_CRED" = 1
+
   bench:
     runs-on: ubuntu-24.04
     steps:

@@ -570,8 +570,15 @@ impl State {
                 break;
             }
             // A missing file fails with ENOENT before Landlock is asked (PATH
-            // lookups try many). Only creating a new entry can be refused.
-            if !matches!(need, Need::Parent(_)) && std::fs::symlink_metadata(&path).is_err() {
+            // lookups try many).
+            // Likewise creating an entry that exists fails with EEXIST, and
+            // removing one that does not with ENOENT, before Landlock is asked.
+            let exists = std::fs::symlink_metadata(&path).is_ok();
+            let reaches_landlock = match need {
+                Need::Parent(Op::Create) => !exists,
+                _ => exists,
+            };
+            if !reaches_landlock {
                 continue;
             }
             if !self.rules.allows(need, &path) {
@@ -1034,7 +1041,12 @@ pub fn suggest_policy(refused: &[Refusal], sensitive: &[PathBuf]) -> String {
         }
         out.push('\n');
     }
-    out
+    let out = out.trim_end();
+    if out.is_empty() {
+        String::new()
+    } else {
+        format!("{out}\n")
+    }
 }
 
 fn toml_key(k: &str) -> String {

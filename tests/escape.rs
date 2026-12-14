@@ -557,7 +557,7 @@ fn t18_clean_step_reports_nothing() {
         .arg(w.out())
         .args(["--", "sh", "-c"])
         .arg(format!(
-            "ls /usr/bin >/dev/null && echo hi > {}/x",
+            "ls /usr/bin >/dev/null && mkdir -p {0} && echo hi > {0}/x",
             w.out().display()
         ))
         .output()

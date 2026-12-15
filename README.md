@@ -1,5 +1,9 @@
 # buildjail
 
+[![CI](https://github.com/ErenYeager1836/buildjail/actions/workflows/ci.yml/badge.svg)](https://github.com/ErenYeager1836/buildjail/actions/workflows/ci.yml)
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
+![Platform: Linux](https://img.shields.io/badge/platform-Linux-lightgrey.svg)
+
 **Run package build scripts with no network and no access to your secrets.**
 
 Building a Rust crate or a Python sdist runs code written by every dependency:
@@ -14,6 +18,8 @@ buildjail lets that code run and takes away what an attacker wants.
 ```console
 $ buildjail run --cargo -- cargo build --offline
 ```
+
+![Demo: a real run, recorded from docs/demo/demo.sh](docs/demo.gif)
 
 Inside the jail, a build step:
 

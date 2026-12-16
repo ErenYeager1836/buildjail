@@ -1,5 +1,5 @@
 name: buildjail Build Sandbox
-description: Run builds with build scripts and proc macros jailed: no network, no secrets. Reports what the jail refused.
+description: "Run builds with build scripts and proc macros jailed (no network, no secrets) and report what the jail refused."
 author: ErenYeager1836
 branding:
   icon: shield

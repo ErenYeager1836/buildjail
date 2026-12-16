@@ -1,7 +1,5 @@
-name: buildjail
-description: >-
-  Run a build with every build script, proc macro and PEP 517 backend jailed:
-  no network, no access to secrets. Reports what the jail refused.
+name: buildjail Build Sandbox
+description: Run builds with build scripts and proc macros jailed: no network, no secrets. Reports what the jail refused.
 author: ErenYeager1836
 branding:
   icon: shield
